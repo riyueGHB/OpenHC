@@ -22,12 +22,13 @@ import io.github.gcbond.openhc.connection.BluetoothAddressPolicy
 import io.github.gcbond.openhc.connection.BluetoothSource
 import io.github.gcbond.openhc.connection.CarHome
 import io.github.gcbond.openhc.connection.DeviceInfo
-import io.github.gcbond.openhc.connection.DisplayPlan
+import io.github.gcbond.openhc.connection.DisplayArea
 import io.github.gcbond.openhc.connection.VideoClarity
 import io.github.gcbond.openhc.connection.withClarity
 import io.github.gcbond.openhc.core.common.identity.HostIdentity
 import io.github.gcbond.openhc.core.hisight.AccessUnit
 import io.github.gcbond.openhc.core.hisight.AccessUnitSink
+import io.github.gcbond.openhc.core.dmsdp.MirrorCommand
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.core.nearby.BleAdvertisement
 import io.github.gcbond.openhc.core.session.SessionEvent
@@ -35,7 +36,6 @@ import io.github.gcbond.openhc.core.session.SocketRunner
 import io.github.gcbond.openhc.core.session.VideoParameters
 import io.github.gcbond.openhc.core.session.WirelessEndReason
 import io.github.gcbond.openhc.core.session.WirelessEvent
-import io.github.gcbond.openhc.info.PhoneInfoFeed
 import io.github.gcbond.openhc.core.session.WirelessReceiverConfig
 import io.github.gcbond.openhc.core.session.WirelessReceiverSession
 import io.github.gcbond.openhc.core.session.WirelessRunnerBridge
@@ -396,6 +396,13 @@ class WirelessController(
         begin(Kind.MANUAL)
     }
 
+    internal fun sendMirror(command: MirrorCommand) {
+        val current = inputTarget ?: return
+        current.runner.submit {
+            if (current !== inputTarget) emptyList() else current.bridge.sendMirror(command)
+        }
+    }
+
     /** 把车机当前的深浅模式（501）告诉手机，见 [io.github.gcbond.openhc.connection.ConnectionController.sendDayNight]。 */
     fun sendDayNight(night: Boolean) {
         val current = inputTarget ?: return
@@ -532,20 +539,15 @@ class WirelessController(
             return blocked(kind, WirelessNotice.StartFailed("没有配对过的手机"), AutoHold.NO_PAIRED_PHONE)
         }
         val fullScreen = settings.fullScreen
+        val mirror = settings.phoneMirrorEnabled
         val display = try {
-            DisplayPlan.resolve(
-                io.github.gcbond.openhc.connection.DisplayArea.screenFor(app, fullScreen),
-                io.github.gcbond.openhc.connection.ResolutionChoice.Auto,
-                settings.fps,
-                settings.uiScalePercent,
-                settings.resolutionPercent,
-            )
+            DisplayArea.forConnection(app, settings, fullScreen, mirror)
         } catch (e: IllegalArgumentException) {
             return blocked(kind, WirelessNotice.StartFailed("屏幕参数不对：${e.message}"), AutoHold.START_FAILED)
         }
-        io.github.gcbond.openhc.connection.DisplayArea.activeFullScreen = fullScreen
-        io.github.gcbond.openhc.connection.DisplayArea.declaredWidth = display.width
-        io.github.gcbond.openhc.connection.DisplayArea.declaredHeight = display.height
+        DisplayArea.activeFullScreen = fullScreen
+        DisplayArea.declaredWidth = display.width
+        DisplayArea.declaredHeight = display.height
         Log.i(TAG, "画布 ${display.width}x${display.height}（全屏${if (fullScreen) "开" else "关"}）")
         val clarity = ClarityPreferences(app).clarity
         val audio = AudioPreferences(app).toSettings()
@@ -567,7 +569,10 @@ class WirelessController(
                 timeouts = WirelessNetworkPlan.timeouts(),
                 audio = audio,
                 mic = mic,
-                phoneData = PhoneInfoFeed.options(settings),
+                // 暂停手机信息同步，升级时也不读取旧版保存的媒体和导航开关。
+                phoneData = null,
+                mirror = mirror,
+                independentLayout = settings.independentLayout,
             )
         } catch (e: IllegalArgumentException) {
             return blocked(kind, WirelessNotice.StartFailed("配置不合法：${e.message}"), AutoHold.START_FAILED)
@@ -981,11 +986,9 @@ class WirelessController(
         var wifiLock: AutoCloseable? = null
 
         /** 车机媒体键的去处（[MediaKeys]）：按键在主线程上转进来，投到协议线程上经桥接发给手机。 */
-        val phoneInfo = PhoneInfoFeed(config.phoneData)
-        val keys = MediaKeys.Target("无线 #$id") { key ->
+        val keys = MediaKeys.Target("无线 #$id", config.mediaKeyInput) { key ->
             if (!tearingDown) runner.submit { MediaKeys.sendNow("无线 #$id", key, bridge::sendInput) }
         }
-        val mediaKeysDeclared = config.mediaKeyInput
 
         /**
          * 声音出口：音频回调在协议线程上，收尾时在执行器停下之后关。日志里的连接编号加上偏移，和有线的区分开。
@@ -1052,7 +1055,6 @@ class WirelessController(
         )
         val causes = WirelessEndTracker()
         var touchNegotiated = false
-        var keyNegotiated = false
         @Volatile
         var tearingDown = false
         var finished = false
@@ -1093,9 +1095,9 @@ class WirelessController(
             // 车机麦克风采到的声音经协议线程送给手机。之前无线路径漏了这一步（只在有线 ConnectionController 里接过），
             // 结果是手机开了麦克风会话、车机也采了音，却一个字节都没送出去：手机等不到车机麦克风的声音，
             // 就退回用手机自己的麦克风，车机扬声器放出来的声音又被手机麦克风收进去送回来，成了回音。
-            mic.attach { bytes, done ->
+            mic.attach { bytes, takeIfCurrent ->
                 runner.submit { now ->
-                    done()
+                    if (!takeIfCurrent()) return@submit emptyList()
                     bridge.sendMicAudio(bytes, 0, bytes.size, now)
                 }
             }
@@ -1110,14 +1112,15 @@ class WirelessController(
         override fun onAccessUnit(unit: AccessUnit) {
             target?.onAccessUnit(unit)
         }
+
+        override fun onVideoSuppressed() {
+            target?.onVideoSuppressed()
+        }
     }
 
     /** 会话事件（TCP 段与认证），在协议线程上。 */
     private fun onProtocolEvent(current: Attempt, event: SessionEvent) {
-        if (event is SessionEvent.PhoneData) {
-            current.phoneInfo.accept(event, current.keys)
-            return
-        }
+        if (event is SessionEvent.PhoneData) return
         if (event is SessionEvent.Diagnostic) Log.d(TAG, "[${current.id}] $event") else Log.i(TAG, "[${current.id}] $event")
         // 在协议线程上同步建好解码器：之后的帧也在这个线程上送，保证第一帧到时解码器已经接上。
         if (event is SessionEvent.VideoNegotiated) prepareDecoder(current, event.video)
@@ -1176,13 +1179,12 @@ class WirelessController(
             }
             is SessionEvent.VideoNegotiated -> {
                 current.touchNegotiated = event.video.touchInput
-                current.keyNegotiated = event.video.keyInput
-                MediaKeys.negotiated(current.keys, current.mediaKeysDeclared, event.video.keyInput)
+                MediaKeys.negotiated(current.keys, event.video.keyInput)
             }
             // PLAY 只在回控连上后才发：手机接受了 PLAY，回控就绪。
             SessionEvent.PlayAccepted -> {
                 current.inputReady = current.touchNegotiated && !current.tearingDown
-                if (current.keyNegotiated && !current.tearingDown) MediaKeys.ready(app, current.keys)
+                if (!current.tearingDown) MediaKeys.ready(app, current.keys)
             }
             is SessionEvent.DeviceSessionReady -> CarHome.onDeviceSessionReady()
             SessionEvent.ProjectionPaused -> CarHome.onProjectionPaused("无线 #${current.id}")
@@ -1245,7 +1247,6 @@ class WirelessController(
         if (current.tearingDown) return
         current.tearingDown = true
         current.inputReady = false
-        current.phoneInfo.close()
         MediaKeys.gone(current.keys)
         // 0. 先停广播：收尾可能要几秒，别让手机这时再按广播连过来。
         current.beacon?.stop("连接收尾")
