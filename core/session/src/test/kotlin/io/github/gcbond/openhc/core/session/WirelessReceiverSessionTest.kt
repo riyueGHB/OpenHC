@@ -81,7 +81,10 @@ class WirelessReceiverSessionTest {
                 is SessionAction.Close -> "close ${names[c.id] ?: c.id}"
                 is SessionAction.OpenUdp -> "udp ${c.localHost} -> ${c.remoteHost}:${c.remotePort}"
                 is SessionAction.BindUdp -> "bind-udp ${c.channel} ${c.localHost}:${c.localPort}"
+                is SessionAction.BindTcp -> "bind-tcp ${c.channel} ${c.localHost}"
+                is SessionAction.ConnectBound -> "connect-bound ${c.channel} ${c.host}:${c.port}"
                 is SessionAction.SendDatagram -> "datagram ${c.bytes.text()}"
+                is SessionAction.SendDatagramTo -> "datagram-to ${c.host}:${c.port} ${c.bytes.text()}"
                 is SessionEvent.Diagnostic -> "diag"
                 is SessionEvent -> "event $c"
             }
@@ -724,6 +727,10 @@ class WirelessReceiverSessionTest {
         assertEquals(NearbySession.deviceId(Synthetic.IDENTITY.host, Synthetic.BLUETOOTH), config.deviceId)
         assertEquals("3", config.authDeviceInfo()["CONNECT_ABILITY_KEY"])
         assertEquals("1", WirelessSynthetic.config(supportsUsb = false).authDeviceInfo()["CONNECT_ABILITY_KEY"])
+        // 深浅模式的「先声明」：手机读 DAY_NIGHT_MODE 决定跟不跟随，之后才认 501。
+        assertEquals("pending", config.authDeviceInfo()["DAY_NIGHT_MODE"])
+        assertEquals("night", WirelessSynthetic.config(dayNight = "night").authDeviceInfo()["DAY_NIGHT_MODE"])
+        assertFailsWith<IllegalArgumentException> { WirelessSynthetic.config(dayNight = "dark") }
         assertTrue(config.qrCode(WirelessSynthetic.PIN).endsWith("&pin=${WirelessSynthetic.PIN}&ability=6"))
         assertTrue(WirelessSynthetic.config(supportsUsb = false).qrCode("000000").endsWith("&ability=4"))
         assertFalse(config.authConfig(WirelessSynthetic.PIN).usbConnection)

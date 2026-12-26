@@ -16,6 +16,8 @@ import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.IdentityLoader
 import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.audio.AudioOutput
+import io.github.gcbond.openhc.audio.MicInput
+import io.github.gcbond.openhc.audio.MicPermission
 import io.github.gcbond.openhc.connection.BluetoothAddressPolicy
 import io.github.gcbond.openhc.connection.BluetoothSource
 import io.github.gcbond.openhc.connection.CarHome
@@ -33,6 +35,7 @@ import io.github.gcbond.openhc.core.session.SocketRunner
 import io.github.gcbond.openhc.core.session.VideoParameters
 import io.github.gcbond.openhc.core.session.WirelessEndReason
 import io.github.gcbond.openhc.core.session.WirelessEvent
+import io.github.gcbond.openhc.info.PhoneInfoFeed
 import io.github.gcbond.openhc.core.session.WirelessReceiverConfig
 import io.github.gcbond.openhc.core.session.WirelessReceiverSession
 import io.github.gcbond.openhc.core.session.WirelessRunnerBridge
@@ -60,6 +63,7 @@ import io.github.gcbond.openhc.startup.BootStart
 import io.github.gcbond.openhc.startup.BootStartPolicy
 import io.github.gcbond.openhc.trust.FileTrustStore
 import io.github.gcbond.openhc.trust.TrustStoreCorruptException
+import io.github.gcbond.openhc.ui.currentDayNight
 import io.github.gcbond.openhc.wifi.CarHotspotAuto
 import io.github.gcbond.openhc.wifi.CarHotspotAutoPreferences
 import io.github.gcbond.openhc.wifi.ScanPause
@@ -253,13 +257,16 @@ class WirelessController(
     }
 
     /**
-     * 点「开始」时顺带拨的手机：最近连成功的那台、蓝牙正连着车机、读得到设备名才拨。是用户点的，不看「自动连接手机」开关、
+     * 点「开始」时顺带拨的手机：最近连成功的那台，读得到设备名就拨。是用户点的，不看「自动连接手机」开关、
      * 冷却和「一次蓝牙连接只拨一次」。
+     *
+     * 以前还要求经典蓝牙已经连着车机，那样手机得先自己连一次（或者在 HiCar 里手动点回连）。但点「开始」时人就在车里，
+     * 拨号本身会把蓝牙连接拉起来，手机先从车机这边收到 HiCar 请求就不用扫码了；拨不通只记一笔，接着等扫码
+     * （[WirelessReceiverSession.startWithDial]）。名字读不到时不拨：拨号要拿它当业务标签。
      */
     private fun manualDialTarget(): ReconnectTarget? {
         val last = wirelessPrefs.lastPhone ?: return null
         val adapter = BluetoothStatus.adapter(app) ?: return null
-        if (phoneConnected(adapter, last) != true) return null
         val name = phoneName(adapter, last) ?: return null
         return ReconnectTarget(last, name)
     }
@@ -387,6 +394,17 @@ class WirelessController(
         }
         cancelAutoRetry()
         begin(Kind.MANUAL)
+    }
+
+    /** 把车机当前的深浅模式（501）告诉手机，见 [io.github.gcbond.openhc.connection.ConnectionController.sendDayNight]。 */
+    fun sendDayNight(night: Boolean) {
+        val current = inputTarget ?: return
+        val label = if (night) "黑夜" else "白天"
+        current.runner.submit {
+            val sent = current.bridge.sendDayNightMode(night)
+            Log.i(TAG, "第 ${current.id} 次无线连接下发深浅模式：$label，发出 ${sent.size} 条")
+            sent
+        }
     }
 
     /** 投屏视图换算好的触摸（主线程）。回控就绪前不发；发送在协议线程上做，异常就地接住。 */
@@ -531,6 +549,7 @@ class WirelessController(
         Log.i(TAG, "画布 ${display.width}x${display.height}（全屏${if (fullScreen) "开" else "关"}）")
         val clarity = ClarityPreferences(app).clarity
         val audio = AudioPreferences(app).toSettings()
+        val mic = AudioPreferences(app).micSettings(MicPermission.granted(app))
         val beacon = if (kind == Kind.RECONNECT) null else beaconPlan(kind, adapter)
         if (kind == Kind.AUTO && beacon == null) {
             return blocked(kind, WirelessNotice.StartFailed("发不了 BLE 广播"), AutoHold.ADVERTISING_UNSUPPORTED)
@@ -540,12 +559,15 @@ class WirelessController(
                 identity = identity,
                 bluetoothAddress = address,
                 display = display.withClarity(clarity),
+                dayNight = currentDayNight(app),
                 trustStore = trustStore,
                 supportsUsb = true,
                 touchInput = true,
                 mediaKeyInput = MediaKeyPreferences(app).enabled,
                 timeouts = WirelessNetworkPlan.timeouts(),
                 audio = audio,
+                mic = mic,
+                phoneData = PhoneInfoFeed.options(settings),
             )
         } catch (e: IllegalArgumentException) {
             return blocked(kind, WirelessNotice.StartFailed("配置不合法：${e.message}"), AutoHold.START_FAILED)
@@ -959,6 +981,7 @@ class WirelessController(
         var wifiLock: AutoCloseable? = null
 
         /** 车机媒体键的去处（[MediaKeys]）：按键在主线程上转进来，投到协议线程上经桥接发给手机。 */
+        val phoneInfo = PhoneInfoFeed(config.phoneData)
         val keys = MediaKeys.Target("无线 #$id") { key ->
             if (!tearingDown) runner.submit { MediaKeys.sendNow("无线 #$id", key, bridge::sendInput) }
         }
@@ -973,7 +996,13 @@ class WirelessController(
             wireless = true,
             mediaFocusChanged = { held -> MediaKeys.mediaFocus(keys, held) },
         ) { change -> runner.submit { bridge.sendAudioFocus(change) } }
-        val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio)
+        /**
+         * 车机麦克风入口：之前无线路径只把 [audio] 传下去、没传麦克风，手机开了麦克风会话车机却没人采集
+         * （日志里只有 MicSessionEstablished，没有任何 OpenHC-Mic 记录），微信语音只能靠手机自己的麦克风，
+         * 车机扬声器的声音被手机麦克风收进去再送回来，就成了回音。有线一直有传，无线漏了。
+         */
+        val mic: MicInput = MicInput(app, AUDIO_ID_BASE + id)
+        val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio, mic)
         private val results = RunnerResults()
         val executor = WirelessPlatformExecutor(
             openRfcomm = { name, uuid, events -> RfcommServer(adapter, name, uuid, events, "OpenHC-Rfcomm-$id") },
@@ -1061,6 +1090,15 @@ class WirelessController(
             results.runner = runner
             results.bridge = bridge
             bridge.attach(runner)
+            // 车机麦克风采到的声音经协议线程送给手机。之前无线路径漏了这一步（只在有线 ConnectionController 里接过），
+            // 结果是手机开了麦克风会话、车机也采了音，却一个字节都没送出去：手机等不到车机麦克风的声音，
+            // 就退回用手机自己的麦克风，车机扬声器放出来的声音又被手机麦克风收进去送回来，成了回音。
+            mic.attach { bytes, done ->
+                runner.submit { now ->
+                    done()
+                    bridge.sendMicAudio(bytes, 0, bytes.size, now)
+                }
+            }
         }
     }
 
@@ -1076,6 +1114,10 @@ class WirelessController(
 
     /** 会话事件（TCP 段与认证），在协议线程上。 */
     private fun onProtocolEvent(current: Attempt, event: SessionEvent) {
+        if (event is SessionEvent.PhoneData) {
+            current.phoneInfo.accept(event, current.keys)
+            return
+        }
         if (event is SessionEvent.Diagnostic) Log.d(TAG, "[${current.id}] $event") else Log.i(TAG, "[${current.id}] $event")
         // 在协议线程上同步建好解码器：之后的帧也在这个线程上送，保证第一帧到时解码器已经接上。
         if (event is SessionEvent.VideoNegotiated) prepareDecoder(current, event.video)
@@ -1203,6 +1245,7 @@ class WirelessController(
         if (current.tearingDown) return
         current.tearingDown = true
         current.inputReady = false
+        current.phoneInfo.close()
         MediaKeys.gone(current.keys)
         // 0. 先停广播：收尾可能要几秒，别让手机这时再按广播连过来。
         current.beacon?.stop("连接收尾")
@@ -1210,6 +1253,7 @@ class WirelessController(
         current.runner.close()
         // 2. 声音、解码器：执行器停了就不会再有回调；关闭超时、强行放弃时协议线程可能还在建解码器，见 [Attempt.decoderLock]。
         current.audio.close()
+        current.mic.close()
         val decoder = synchronized(current.decoderLock) {
             current.sink.target = null
             mutableDecoder.value = null

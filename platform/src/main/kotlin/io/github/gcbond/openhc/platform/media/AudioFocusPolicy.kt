@@ -6,7 +6,7 @@ package io.github.gcbond.openhc.platform.media
  *
  * | 用途 | 按出声申请时 | 什么时候申请 | 什么时候放弃 |
  * |---|---|---|---|
- * | 媒体 | 长期（GAIN） | 手机要媒体焦点；手机从没发过焦点消息时，媒体这一路开始出声 | 还在出声时先不放；手机放弃后 [MEDIA_RELEASE_MILLIS] 内没再要；手机从没发过焦点消息时，出声停了 [MEDIA_IDLE_MILLIS] |
+ * | 媒体 | 长期（GAIN） | 手机要媒体焦点；手机从没发过焦点消息时，媒体这一路开始出声 | 还在出声、或被别的应用临时占用（通话、车机语音）时先不放；手机放弃后 [MEDIA_RELEASE_MILLIS] 内没再要；手机从没发过焦点消息时，出声停了 [MEDIA_IDLE_MILLIS] |
  * | 导航、提示与语音 | 短暂并压低别人 | 手机的分流焦点消息要这一路，或这一路开始出声 | 声音停了 [TRANSIENT_HOLD_MILLIS] 就放（手机不发放弃也放）；手机要了却一直没声音，等 [TRANSIENT_WAIT_MILLIS]；手机放弃了却还在响，最多再等 [TRANSIENT_FORCE_MILLIS] |
  * | 通话、铃声 | 短暂 | 同上；另外手机报来电 / 通话中时（[callStateChanged]）也申请，挂断前一直拿着 | 同上（挂断之后） |
  *
@@ -163,6 +163,15 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
     /** 语音助手在用：到这个时间还没报空闲就当空闲；null 表示空闲。 */
     private var assistantUntil: Long? = null
 
+    /**
+     * 语音助手的声音是不是单独走了一路（手机把提示与语音分流出来）。
+     *
+     * 只有分流时压低媒体才有意义：回答在独立的一路上，压住媒体那一路（音乐）才能听清回答。
+     * 不分流时提示音、音乐、回答全混在媒体一路发过来，压媒体等于把回答自己也压到 30%，
+     * 听起来就是「助手说话声音很小」（实测鸿蒙 NEXT 和 4.2 都不分流）。
+     */
+    private var assistantSeparate = false
+
     // ---------------- 输入 ----------------
 
     /**
@@ -276,7 +285,12 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
                 slot.state = State.HELD
                 slot.clearSelf()
                 setLevel(slot, Level.NORMAL, out)
-                if (media) tellPhoneGained(out)
+                if (media) {
+                    val toldPause = phoneToldLoss
+                    tellPhoneGained(out)
+                    // 刚叫手机接着放，它之前那次「放弃」就不算数了，免得马上又按放弃计时把焦点放掉。
+                    if (toldPause) slot.phoneAbandonedAt = null
+                }
             }
             Change.LOSS -> {
                 slot.state = State.LOST
@@ -323,10 +337,16 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         return out
     }
 
-    /** 手机报语音助手状态：在用时媒体在本地压低，空闲后恢复。不申请焦点（助手出声时那一路自己会申请）。 */
-    fun assistantStateChanged(active: Boolean, nowMillis: Long): List<Command> {
+    /**
+     * 手机报语音助手状态：在用时媒体在本地压低，空闲后恢复。不申请焦点（助手出声时那一路自己会申请）。
+     *
+     * [separate] 表示助手的声音是不是单独走了一路（手机分流了「提示与语音」）。只有分流时才压低媒体：
+     * 不分流时回答就混在媒体那一路里，压低它等于把回答自己的音量调到 30%，听起来就是助手说话很小声。
+     */
+    fun assistantStateChanged(active: Boolean, nowMillis: Long, separate: Boolean = false): List<Command> {
         val out = ArrayList<Command>(1)
         assistantUntil = if (active) nowMillis + ASSISTANT_STATE_MAX_MILLIS else null
+        assistantSeparate = active && separate
         applyAll(out)
         update(nowMillis, out)
         return out
@@ -357,6 +377,7 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         if (!keepCall) {
             callPhase = CallPhase.IDLE
             assistantUntil = null
+            assistantSeparate = false
         }
         for (slot in slots.values) {
             slot.sounding = 0
@@ -396,6 +417,7 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         assistantUntil?.let { until ->
             if (nowMillis >= until) {
                 assistantUntil = null
+                assistantSeparate = false
                 applyAll(out)
             }
         }
@@ -417,6 +439,9 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
     private fun releaseAt(slot: Slot): Long? {
         if (!slot.state.active || slot.pinned) return null
         if (slot.usage == AudioUsage.MEDIA) {
+            // 被别的应用临时占用（通话、车机语音）时先不放：等它释放、系统把焦点还回来（GAIN），
+            // 好借这次 GAIN 告诉手机「接着放」。以前这时按手机的放弃计时放掉，通话结束后手机就一直停在暂停上。
+            if (slot.state == State.LOST_TRANSIENT || slot.state == State.DUCKED) return null
             // 还在出声就先不放：手机播报前常先发「放弃媒体焦点」，声音其实没停，放了播报后就只剩播报那一路。
             if (slot.sounding > 0) return null
             if (slot.phoneWants) return null
@@ -466,7 +491,8 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         if (slot.usage == AudioUsage.MEDIA) {
             if (callPhase != CallPhase.IDLE) {
                 level = Level.MUTED
-            } else if (assistantUntil != null && level == Level.NORMAL) {
+            } else if (assistantUntil != null && assistantSeparate && level == Level.NORMAL) {
+                // 只在助手的声音单独走一路时才压媒体。不分流时回答就混在这一路里，压下去等于压回答自己。
                 level = Level.DUCKED
             }
         }

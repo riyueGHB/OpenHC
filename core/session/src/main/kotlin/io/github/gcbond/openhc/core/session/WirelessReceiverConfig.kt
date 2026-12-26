@@ -5,6 +5,7 @@ import io.github.gcbond.openhc.core.auth.PinCodes
 import io.github.gcbond.openhc.core.auth.TrustStore
 import io.github.gcbond.openhc.core.common.identity.BluetoothAddress
 import io.github.gcbond.openhc.core.common.identity.IdentityAssets
+import io.github.gcbond.openhc.core.dmsdp.DmsdpConfig
 import io.github.gcbond.openhc.core.nearby.NearbySession
 import io.github.gcbond.openhc.core.nearby.PairingQrCode
 import java.security.SecureRandom
@@ -29,6 +30,8 @@ class WirelessReceiverConfig(
     val supportsUsb: Boolean = true,
     /** 认证外层消息的 `version` 字段取值，默认取身份资产里的。 */
     val authEnvelopeVersion: String = identity.authEnvelopeVersion,
+    /** 认证应答里声明给手机的昼夜 `DAY_NIGHT_MODE`，含义同 [ReceiverConfig.dayNight]。 */
+    val dayNight: String = "pending",
     /** 连接码、各层加密 IV 等的随机来源。测试里可以传确定序列。 */
     val random: SecureRandom = SecureRandom(),
     /** 墙上时间（毫秒），只用于投屏控制消息的 Date 头。 */
@@ -46,6 +49,13 @@ class WirelessReceiverConfig(
     val timeouts: WirelessTimeouts = WirelessTimeouts(),
     /** WiFi 阶段是否声明扬声器，规则与有线的 [ReceiverConfig.audio] 相同；null（默认）不声明。 */
     val audio: AudioSettings? = null,
+    /**
+     * WiFi 阶段是否声明麦克风，规则与有线的 [ReceiverConfig.mic] 相同；null（默认）不声明。
+     * 不声明时手机只拿到 display/speaker 两个服务，通话声音留在手机上（不走 DMSDP）。
+     */
+    val mic: MicSettings? = null,
+    /** WiFi 阶段是否订阅手机数据，规则与有线的 [ReceiverConfig.phoneData] 相同；null（默认）不订阅。 */
+    val phoneData: DmsdpConfig.PhoneData? = null,
 ) {
     /** 本机 deviceId（64 位大写十六进制），与有线同一算法。 */
     val deviceId: String
@@ -56,6 +66,7 @@ class WirelessReceiverConfig(
         }
         deviceId = NearbySession.deviceId(identity.host, bluetoothAddress)
         require(authEnvelopeVersion.isNotEmpty()) { "authEnvelopeVersion 不能为空" }
+        require(dayNight in ReceiverConfig.DAY_NIGHT_VALUES) { "dayNight 只能是 day / night / pending，实际 $dayNight" }
         if (pin != null) require(PinCodes.isValid(pin)) { "连接码必须是 6 位数字" }
         // WiFi 阶段的配置在会话途中才建；这里先用占位地址试建一遍，把显示参数等错误提前到启动时。
         wifiPhaseConfig(ReceiverConfig.WILDCARD)
@@ -72,6 +83,7 @@ class WirelessReceiverConfig(
         identity = identity,
         bluetoothAddress = bluetoothAddress,
         localIp = localIp,
+        dayNight = dayNight,
         controlPort = UNUSED_CONTROL_PORT,
         display = display,
         authEnvelopeVersion = authEnvelopeVersion,
@@ -85,16 +97,19 @@ class WirelessReceiverConfig(
         keyInput = keyInput,
         mediaKeyInput = mediaKeyInput,
         audio = audio,
+        mic = mic,
+        phoneData = phoneData,
     )
 
     internal fun authConfig(pinCode: String): HiCarAuthConfig =
         HiCarAuthConfig(identity.authService, deviceId, authEnvelopeVersion, pinCode, usbConnection = false)
 
-    /** 认证握手应答里回给手机的车机信息：连接能力（只无线 1，无线和 USB 都支持 3）、完整车型编号、品牌。 */
+    /** 认证应答里回给手机的车机信息：连接能力（只无线 1，无线和 USB 都支持 3）、车型编号、品牌、当前昼夜。 */
     internal fun authDeviceInfo(): Map<String, String> = linkedMapOf(
         "CONNECT_ABILITY_KEY" to if (supportsUsb) CONNECT_ABILITY_BOTH else CONNECT_ABILITY_WIRELESS,
         "CAR_MODE_ID" to identity.host.fullModel,
         "CAR_BRAND" to identity.host.brand,
+        "DAY_NIGHT_MODE" to dayNight,
     )
 
     override fun toString() = "WirelessReceiverConfig(画布=${display.width}x${display.height}@${display.fps})"

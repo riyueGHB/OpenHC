@@ -44,6 +44,7 @@ internal object Synthetic {
         controlLocalFilter: Boolean = true,
         wallMillis: Long = 1_767_312_000_000L,
         audio: AudioSettings? = null,
+        dayNight: String = "pending",
     ) = ReceiverConfig(
         identity = IDENTITY,
         bluetoothAddress = BLUETOOTH,
@@ -51,6 +52,7 @@ internal object Synthetic {
         controlPort = port,
         display = display,
         authEnvelopeVersion = ENVELOPE_VERSION,
+        dayNight = dayNight,
         trustStore = InMemoryTrustStore(),
         controlBindHost = controlBindHost,
         controlLocalFilter = controlLocalFilter,
@@ -253,6 +255,17 @@ internal class FakeDmsdp(private val calls: MutableList<String>) : DmsdpLayer {
     override fun sendAudioFocus(change: CarAudioFocus): List<DmsdpOutput> {
         calls += "dmsdp.sendAudioFocus(${change.type})"
         return listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, "focus:${change.type}".bytes()))
+    }
+
+    /** 手机数据连接绑好：默认回一条 `data-port:端口`，再要求连手机的 41000。 */
+    override fun phoneDataBound(port: Int): List<DmsdpOutput> {
+        calls += "dmsdp.phoneDataBound($port)"
+        return listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, "data-port:$port".bytes()), DmsdpAction.ConnectPhoneData(41000))
+    }
+
+    override fun phoneDataFailed(reason: String): List<DmsdpOutput> {
+        calls += "dmsdp.phoneDataFailed"
+        return emptyList()
     }
 }
 

@@ -156,7 +156,7 @@ class SocketRunner(
     var failure: Throwable? = null
         private set
 
-    val isTerminated: Boolean get() = terminated.count == 0L
+    val isTerminated: Boolean get() = terminated.count == 0L && loopThread?.isAlive != true
 
     /** 启动协议线程；会话的 [SessionLogic.start] 在协议线程上调用。只能调用一次。 */
     fun start() {
@@ -184,7 +184,16 @@ class SocketRunner(
     }
 
     /** 等协议线程结束（全部资源已关闭、全部线程已退出）。 */
-    fun awaitTermination(timeoutMillis: Long): Boolean = terminated.await(timeoutMillis, TimeUnit.MILLISECONDS)
+    fun awaitTermination(timeoutMillis: Long): Boolean {
+        if (timeoutMillis <= 0) return isTerminated
+        val start = System.nanoTime()
+        if (!terminated.await(timeoutMillis, TimeUnit.MILLISECONDS)) return false
+        // finally 发出信号后，协议线程还要退出 run()。只用剩余预算等它，避免 join(0) 无限等待。
+        val thread = loopThread ?: return true
+        val remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMillis) - (System.nanoTime() - start)
+        if (remaining > 0 && thread.isAlive) TimeUnit.NANOSECONDS.timedJoin(thread, remaining)
+        return !thread.isAlive
+    }
 
     /**
      * 结束并等待：先 [stop] 请会话正常收尾；[Options.stopGraceMillis] 内没结束，就从当前线程直接关掉全部 socket
@@ -283,11 +292,14 @@ class SocketRunner(
             when (output) {
                 is SessionAction.Listen -> listen(output)
                 is SessionAction.Connect -> connect(output)
+                is SessionAction.BindTcp -> bindTcp(output)
+                is SessionAction.ConnectBound -> connectBound(output)
                 is SessionAction.Write -> write(output)
                 is SessionAction.Close -> closeResource(output.id)
                 is SessionAction.OpenUdp -> openUdp(output)
                 is SessionAction.BindUdp -> bindUdp(output)
                 is SessionAction.SendDatagram -> sendDatagram(output)
+                is SessionAction.SendDatagramTo -> sendDatagramTo(output)
                 is SessionEvent -> deliver(output)
             }
         }
@@ -358,6 +370,47 @@ class SocketRunner(
         }
     }
 
+    private fun bindTcp(action: SessionAction.BindTcp) {
+        val socket = Socket()
+        try {
+            socket.bind(InetSocketAddress(InetAddress.getByName(action.localHost), 0))
+        } catch (e: IOException) {
+            closeQuietly(socket)
+            val message = "在 ${action.localHost} 上绑 TCP 端口失败：${describe(e)}"
+            immediate.add { session.onIoError(action.id, message, now()) }
+            return
+        }
+        val connection = ConnectionResource(action.id, socket, options.buffersPerConnection, options.readBufferBytes)
+        if (!register(connection, null)) {
+            closeQuietly(socket)
+            return
+        }
+        val port = socket.localPort
+        immediate.add { session.onListening(action.id, port, now()) }
+    }
+
+    private fun connectBound(action: SessionAction.ConnectBound) {
+        val connection = lookup(action.id) as? ConnectionResource ?: return
+        if (connection.closed.get()) return
+        val thread = newThread(action.channel, action.id) {
+            try {
+                connection.socket.connect(InetSocketAddress(InetAddress.getByName(action.host), action.port), options.connectTimeoutMillis)
+            } catch (e: IOException) {
+                if (!connection.closed.get()) {
+                    post(Input.Failed(action.id, "连接 ${action.host}:${action.port} 失败：${describe(e)}"))
+                }
+                return@newThread
+            }
+            post(Input.Connected(action.id))
+            readLoop(connection)
+        }
+        if (!register(connection, thread)) {
+            closeQuietly(connection.socket)
+            return
+        }
+        thread.start()
+    }
+
     private fun write(action: SessionAction.Write) {
         val connection = lookup(action.id) as? ConnectionResource ?: return
         try {
@@ -408,6 +461,19 @@ class SocketRunner(
         thread.start()
         val port = socket.localPort
         immediate.add { session.onListening(action.id, port, now()) }
+    }
+
+    private fun sendDatagramTo(action: SessionAction.SendDatagramTo) {
+        val udp = lookup(action.id) as? UdpResource ?: return
+        try {
+            val address = InetSocketAddress(InetAddress.getByName(action.host), action.port)
+            udp.socket.send(DatagramPacket(action.bytes, action.bytes.size, address))
+        } catch (e: IOException) {
+            if (!udp.closed.get()) {
+                val message = "发 UDP 数据报（${action.host}:${action.port}）失败：${describe(e)}"
+                immediate.add { session.onIoError(action.id, message, now()) }
+            }
+        }
     }
 
     private fun sendDatagram(action: SessionAction.SendDatagram) {
